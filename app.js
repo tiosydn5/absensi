@@ -2,7 +2,7 @@
 // VECTRA // Main Application Controller (Command Center + Mobile Portal)
 // ============================================================================
 
-import { createDataClient, isDemoMode } from './config.js';
+import { createDataClient, isDemoMode, resetLoginLockout } from './config.js';
 import {
   calculateHaversineDistance,
   captureWatermarkedPhoto,
@@ -3978,6 +3978,9 @@ async function boot() {
     }
 
     state.profile = profile;
+    if (profile.email || session?.user?.email) {
+      resetLoginLockout(profile.email || session?.user?.email);
+    }
     state.viewShell = profile.role === 'employee' ? 'portal' : 'admin';
 
     bindShellListeners();

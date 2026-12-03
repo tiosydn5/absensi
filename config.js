@@ -35,6 +35,145 @@ function safeStorageRemove(key) {
   }
 }
 
+const LOGIN_LOCKOUT_STORAGE_KEY = 'vectra_login_lockout_v1';
+const LOGIN_LOCKOUT_STALE_MS = 24 * 60 * 60 * 1000; // 24 jam
+const LOGIN_LOCKOUT_MAX_ENTRIES = 50;
+const LOGIN_LOCKOUT_TIERS = [
+  { attempts: 10, durationMs: 15 * 60 * 1000 }, // 15 menit
+  { attempts: 6, durationMs: 2 * 60 * 1000 },   // 2 menit
+  { attempts: 3, durationMs: 30 * 1000 }        // 30 detik
+];
+
+let memoryLockoutStore = {};
+
+export function normalizeLoginIdentifier(email) {
+  const normalized = String(email || '').trim().toLowerCase();
+  return normalized || '__empty__';
+}
+
+function sanitizeLockoutStore(raw, now = Date.now()) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const entries = [];
+  for (const [key, val] of Object.entries(raw)) {
+    if (!val || typeof val !== 'object') continue;
+    const failedCount = Math.max(0, Math.floor(Number(val.failedCount) || 0));
+    const lockedUntil = Math.max(0, Number(val.lockedUntil) || 0);
+    const lastFailedAt = Math.max(0, Number(val.lastFailedAt) || 0);
+    if (failedCount === 0 && lockedUntil <= now) continue;
+    if (lockedUntil <= now && lastFailedAt > 0 && (now - lastFailedAt) > LOGIN_LOCKOUT_STALE_MS) continue;
+    entries.push([String(key), { failedCount, lockedUntil, lastFailedAt }]);
+  }
+  entries.sort((a, b) => b[1].lastFailedAt - a[1].lastFailedAt);
+  return Object.fromEntries(entries.slice(0, LOGIN_LOCKOUT_MAX_ENTRIES));
+}
+
+function readLockoutStore(now = Date.now()) {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      const raw = localStorage.getItem(LOGIN_LOCKOUT_STORAGE_KEY);
+      if (raw) {
+        const parsed = sanitizeLockoutStore(JSON.parse(raw), now);
+        memoryLockoutStore = parsed;
+        return { ...parsed };
+      }
+    }
+  } catch {
+    // Fallback to in-memory store when localStorage is blocked or corrupted
+  }
+  memoryLockoutStore = sanitizeLockoutStore(memoryLockoutStore, now);
+  return { ...memoryLockoutStore };
+}
+
+function writeLockoutStore(store, now = Date.now()) {
+  const clean = sanitizeLockoutStore(store, now);
+  memoryLockoutStore = clean;
+  try {
+    if (typeof localStorage !== 'undefined') {
+      if (Object.keys(clean).length === 0) {
+        localStorage.removeItem(LOGIN_LOCKOUT_STORAGE_KEY);
+      } else {
+        localStorage.setItem(LOGIN_LOCKOUT_STORAGE_KEY, JSON.stringify(clean));
+      }
+    }
+  } catch {
+    // Keep in-memory fallback silently when localStorage is blocked
+  }
+  return clean;
+}
+
+function getLockoutDurationMs(failedCount) {
+  for (const tier of LOGIN_LOCKOUT_TIERS) {
+    if (failedCount >= tier.attempts) return tier.durationMs;
+  }
+  return 0;
+}
+
+export function formatLockoutCountdown(remainingMs) {
+  const totalSeconds = Math.max(0, Math.ceil((Number(remainingMs) || 0) / 1000));
+  const mins = Math.floor(totalSeconds / 60);
+  const secs = totalSeconds % 60;
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
+export function getLoginLockoutStatus(email, now = Date.now()) {
+  const identifier = normalizeLoginIdentifier(email);
+  const store = readLockoutStore(now);
+  const record = store[identifier] || { failedCount: 0, lockedUntil: 0, lastFailedAt: 0 };
+  const remainingMs = Math.max(0, record.lockedUntil - now);
+  return {
+    identifier,
+    failedCount: record.failedCount,
+    lockedUntil: record.lockedUntil,
+    isLocked: remainingMs > 0,
+    remainingMs,
+    remainingSeconds: Math.ceil(remainingMs / 1000)
+  };
+}
+
+export function recordFailedLoginAttempt(email, now = Date.now()) {
+  const identifier = normalizeLoginIdentifier(email);
+  const store = readLockoutStore(now);
+  const prev = store[identifier] || { failedCount: 0, lockedUntil: 0, lastFailedAt: 0 };
+  const failedCount = prev.failedCount + 1;
+  const durationMs = getLockoutDurationMs(failedCount);
+  const lockedUntil = durationMs > 0 ? Math.max(prev.lockedUntil, now + durationMs) : prev.lockedUntil;
+  store[identifier] = {
+    failedCount,
+    lockedUntil,
+    lastFailedAt: now
+  };
+  writeLockoutStore(store, now);
+  return getLoginLockoutStatus(identifier, now);
+}
+
+export function resetLoginLockout(email) {
+  const identifier = normalizeLoginIdentifier(email);
+  const now = Date.now();
+  const store = readLockoutStore(now);
+  if (Object.prototype.hasOwnProperty.call(store, identifier)) {
+    delete store[identifier];
+    writeLockoutStore(store, now);
+  }
+  return getLoginLockoutStatus(identifier, now);
+}
+
+export function getSafeLoginErrorMessage(err) {
+  if (err && err.code === 'LOGIN_LOCKED') {
+    return err.message;
+  }
+  const raw = String(err?.message || '').toLowerCase();
+  if (/network|failed to fetch|fetch|timeout|offline|cdn/.test(raw)) {
+    return 'Koneksi ke layanan autentikasi sedang terganggu. Periksa jaringan Anda lalu coba lagi.';
+  }
+  if (/too many requests|rate limit|429/.test(raw)) {
+    return 'Terlalu banyak percobaan login. Silakan tunggu beberapa saat sebelum mencoba kembali.';
+  }
+  if (/email not confirmed|confirm/.test(raw)) {
+    return 'Akun belum terverifikasi. Periksa kotak masuk email Anda untuk konfirmasi.';
+  }
+  return 'Email atau kata sandi tidak valid. Periksa kembali kredensial Anda.';
+}
+
 export const DEFAULT_SUPABASE_PROJECT_ID = 'YOUR-PROJECT-ID';
 export const DEFAULT_SUPABASE_URL = 'https://YOUR-PROJECT-ID.supabase.co';
 export const DEFAULT_SUPABASE_REST_URL = 'https://YOUR-PROJECT-ID.supabase.co/rest/v1/';
@@ -231,14 +370,37 @@ export function createDataClient() {
         return demoEngine.getCurrentProfile();
       },
 
-      async signInWithEmail(email) {
-        const match = demoEngine.state.profiles.find(
-          (p) => p.email.toLowerCase() === String(email || '').trim().toLowerCase()
-        );
-        if (!match) {
-          throw new Error('Email tidak ditemukan di dataset demo. Gunakan tombol Role Switcher cepat.');
+      async signInWithEmail(email, password) {
+        const lockout = getLoginLockoutStatus(email);
+        if (lockout.isLocked) {
+          const lockErr = new Error(
+            `Terlalu banyak percobaan login gagal. Coba lagi dalam ${formatLockoutCountdown(lockout.remainingMs)}.`
+          );
+          lockErr.code = 'LOGIN_LOCKED';
+          lockErr.lockout = lockout;
+          throw lockErr;
         }
-        return demoEngine.setCurrentUserById(match.id);
+
+        const cleanEmail = String(email || '').trim().toLowerCase();
+        const cleanPassword = String(password || '');
+        const match = demoEngine.state.profiles.find(
+          (p) => p.email.toLowerCase() === cleanEmail && p.is_active !== false
+        );
+        if (!match || cleanPassword !== 'VectraDemo2026!') {
+          const nextLockout = recordFailedLoginAttempt(email);
+          const authErr = new Error('Email atau kata sandi tidak valid.');
+          authErr.code = 'INVALID_CREDENTIALS';
+          authErr.lockout = nextLockout;
+          throw authErr;
+        }
+
+        resetLoginLockout(email);
+        const profile = demoEngine.setCurrentUserById(match.id);
+        return {
+          user: { id: profile.id, email: profile.email },
+          session: { user: { id: profile.id, email: profile.email } },
+          profile
+        };
       },
 
       async signInDemoRole(role) {
@@ -545,9 +707,28 @@ export function createDataClient() {
     },
 
     async signInWithEmail(email, password, inviteToken = '') {
+      const lockout = getLoginLockoutStatus(email);
+      if (lockout.isLocked) {
+        const lockErr = new Error(
+          `Terlalu banyak percobaan login gagal. Coba lagi dalam ${formatLockoutCountdown(lockout.remainingMs)}.`
+        );
+        lockErr.code = 'LOGIN_LOCKED';
+        lockErr.lockout = lockout;
+        throw lockErr;
+      }
+
       const sb = await getSupabaseInstance();
-      const { data, error } = await sb.auth.signInWithPassword({ email, password });
-      if (error) throw error;
+      const { data, error } = await sb.auth.signInWithPassword({
+        email: String(email || '').trim(),
+        password
+      });
+      if (error) {
+        const nextLockout = recordFailedLoginAttempt(email);
+        error.lockout = nextLockout;
+        throw error;
+      }
+
+      resetLoginLockout(email);
       let { data: profile, error: profErr } = await sb
         .from('att_profiles')
         .select('*')

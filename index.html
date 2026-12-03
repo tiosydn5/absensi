@@ -91,7 +91,15 @@
             >
           </div>
 
-          <button type="submit" id="login-submit-btn" class="w-full min-h-[44px] px-4 py-2.5 rounded-md bg-[#111815] text-[#FFFFFF] hover:bg-[#1E2924] text-sm font-semibold transition-colors">
+          <div id="login-lockout-banner" role="alert" aria-live="polite" class="hidden p-3 rounded-lg border border-[#F59E0B] bg-[#FFFBEB] text-[#92400E] text-xs space-y-1">
+            <div class="flex items-center justify-between gap-2 font-semibold">
+              <span class="min-w-0">Akses Login Dikunci Sementara</span>
+              <span id="login-lockout-countdown" class="tabular-nums font-bold px-2 py-0.5 rounded bg-[#FEF3C7] text-[#78350F] shrink-0">00:00</span>
+            </div>
+            <p id="login-lockout-message" class="text-[11px] leading-relaxed text-[#92400E] break-words"></p>
+          </div>
+
+          <button type="submit" id="login-submit-btn" class="w-full min-h-[44px] px-4 py-2.5 rounded-md bg-[#111815] text-[#FFFFFF] hover:bg-[#1E2924] text-sm font-semibold transition-colors disabled:opacity-50 disabled:cursor-not-allowed tabular-nums">
             Masuk ke Command Center
           </button>
         </form>
@@ -416,7 +424,12 @@
       isSupabaseConfigured,
       saveSupabaseCredentials,
       clearSupabaseCredentials,
-      createDataClient
+      createDataClient,
+      getLoginLockoutStatus,
+      recordFailedLoginAttempt,
+      resetLoginLockout,
+      formatLockoutCountdown,
+      getSafeLoginErrorMessage
     } from './config.js';
     import { formatWibDateTime } from './anti-fraud.js';
 
@@ -478,8 +491,66 @@
       const inviteForm = document.getElementById('invite-form');
       const authHeading = document.getElementById('auth-heading');
       const authSubheading = document.getElementById('auth-subheading');
+      const loginEmailInput = document.getElementById('login-email');
+      const loginPasswordInput = document.getElementById('login-password');
+      const submitBtn = document.getElementById('login-submit-btn');
+      const lockoutBanner = document.getElementById('login-lockout-banner');
+      const lockoutCountdownEl = document.getElementById('login-lockout-countdown');
+      const lockoutMessageEl = document.getElementById('login-lockout-message');
 
       let activeInviteData = null;
+      let lockoutTimerId = null;
+      let isSubmittingLogin = false;
+
+      function stopLockoutTimer() {
+        if (lockoutTimerId !== null) {
+          clearInterval(lockoutTimerId);
+          lockoutTimerId = null;
+        }
+      }
+
+      function renderLockoutState(status) {
+        if (!submitBtn || !lockoutBanner) return;
+        if (status.isLocked) {
+          const countdownText = formatLockoutCountdown(status.remainingMs);
+          if (lockoutCountdownEl) lockoutCountdownEl.textContent = countdownText;
+          if (lockoutMessageEl) {
+            lockoutMessageEl.textContent =
+              'Terlalu banyak percobaan login gagal. Silakan tunggu hingga hitung mundur selesai sebelum mencoba kembali.';
+          }
+          lockoutBanner.classList.remove('hidden');
+          submitBtn.disabled = true;
+          submitBtn.textContent = `Terkunci (${countdownText})`;
+        } else {
+          lockoutBanner.classList.add('hidden');
+          if (!isSubmittingLogin) {
+            submitBtn.disabled = false;
+            submitBtn.textContent = 'Masuk ke Command Center';
+          }
+        }
+      }
+
+      function syncLoginLockoutUi(emailOverride) {
+        const currentEmail = typeof emailOverride === 'string'
+          ? emailOverride
+          : (loginEmailInput ? loginEmailInput.value : '');
+        const status = getLoginLockoutStatus(currentEmail);
+        renderLockoutState(status);
+        if (status.isLocked) {
+          if (lockoutTimerId === null) {
+            lockoutTimerId = setInterval(() => {
+              const liveStatus = getLoginLockoutStatus(loginEmailInput ? loginEmailInput.value : '');
+              renderLockoutState(liveStatus);
+              if (!liveStatus.isLocked) {
+                stopLockoutTimer();
+              }
+            }, 250);
+          }
+        } else {
+          stopLockoutTimer();
+        }
+        return status;
+      }
 
       function switchAuthTab(mode) {
         hideAlert();
@@ -497,10 +568,13 @@
         if (mode === 'login') {
           authHeading.textContent = 'Masuk ke Workspace';
           authSubheading.textContent = 'Akses terenkripsi berbasis perusahaan untuk HRD, Supervisor, dan Karyawan.';
+          syncLoginLockoutUi();
         } else if (mode === 'signup') {
+          stopLockoutTimer();
           authHeading.textContent = 'Buat Workspace Perusahaan';
           authSubheading.textContent = 'Daftar langsung sebagai HRD / Pemilik perusahaan baru.';
         } else {
+          stopLockoutTimer();
           authHeading.textContent = 'Aktivasi Akun Undangan Karyawan';
           authSubheading.textContent = 'Masukkan kode undangan dari HRD untuk membuat password & bergabung ke perusahaan.';
         }
@@ -509,6 +583,12 @@
       tabLogin.addEventListener('click', () => switchAuthTab('login'));
       tabSignup.addEventListener('click', () => switchAuthTab('signup'));
       tabInvite.addEventListener('click', () => switchAuthTab('invite'));
+
+      if (loginEmailInput) {
+        loginEmailInput.addEventListener('input', () => syncLoginLockoutUi(loginEmailInput.value));
+        loginEmailInput.addEventListener('change', () => syncLoginLockoutUi(loginEmailInput.value));
+      }
+      window.addEventListener('beforeunload', stopLockoutTimer);
 
       // Supabase Override Drawer
       const sbToggle = document.getElementById('toggle-sb-config');
@@ -627,40 +707,65 @@
         lookupInviteCode(urlInviteToken);
       }
 
-      const submitBtn = document.getElementById('login-submit-btn');
+      if (!urlInviteToken) {
+        syncLoginLockoutUi();
+      }
+
       loginForm.addEventListener('submit', async (e) => {
         e.preventDefault();
-        const email = document.getElementById('login-email').value.trim();
-        const password = document.getElementById('login-password').value;
+        const email = loginEmailInput ? loginEmailInput.value.trim() : '';
+        const password = loginPasswordInput ? loginPasswordInput.value : '';
 
-        if (!email || !password) {
-          showAlert('Email perusahaan dan kata sandi wajib diisi.', true);
+        const preLockout = syncLoginLockoutUi(email);
+        if (preLockout.isLocked) {
+          hideAlert();
           return;
         }
 
-        if (!isSupabaseConfigured()) {
+        if (!email || !password) {
+          const nextLockout = recordFailedLoginAttempt(email);
+          if (nextLockout.isLocked) {
+            hideAlert();
+            syncLoginLockoutUi(email);
+          } else {
+            showAlert('Email perusahaan dan kata sandi wajib diisi.', true);
+          }
+          return;
+        }
+
+        const client = createDataClient();
+        if (client.mode !== 'demo' && !isSupabaseConfigured()) {
           showAlert('Supabase Live belum dikonfigurasi. Atur Project URL & Publishable/Anon Key atau gunakan Mode Demo.', true);
           return;
         }
 
+        isSubmittingLogin = true;
         submitBtn.disabled = true;
         submitBtn.textContent = 'Memverifikasi sesi...';
+        hideAlert();
         try {
           let pendingInvite = urlInviteToken || invTokenInput.value.trim().toUpperCase();
           if (!pendingInvite) {
             try { pendingInvite = sessionStorage.getItem('vectra_pending_invite') || ''; } catch {}
           }
-          const client = createDataClient();
           const loginRes = await client.signInWithEmail(email, password, pendingInvite);
+          resetLoginLockout(email);
+          stopLockoutTimer();
           if (loginRes?.profile) {
             try { sessionStorage.removeItem('vectra_pending_invite'); } catch {}
           }
-          window.location.href = 'app.html?mode=live';
+          window.location.href = client.mode === 'demo' ? 'app.html?mode=demo' : 'app.html?mode=live';
         } catch (err) {
-          showAlert(err.message || 'Gagal login ke Supabase. Periksa email atau kata sandi.', true);
+          const postLockout = err?.lockout || getLoginLockoutStatus(email);
+          if (postLockout.isLocked) {
+            hideAlert();
+            syncLoginLockoutUi(email);
+          } else {
+            showAlert(getSafeLoginErrorMessage(err), true);
+          }
         } finally {
-          submitBtn.disabled = false;
-          submitBtn.textContent = 'Masuk ke Command Center';
+          isSubmittingLogin = false;
+          syncLoginLockoutUi(loginEmailInput ? loginEmailInput.value : '');
         }
       });
 
